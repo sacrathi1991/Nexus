@@ -30,6 +30,14 @@ class User(Base):
     email = Column(String, unique=True, nullable=False)
     hashed_password = Column(String, nullable=False)
     role = Column(String, nullable=False, default="user")  # "user" or "admin"
+    # Which Northwind employee this login identity maps to, for NL2SQL's
+    # row-level security (nl2sql.access_control's user_context =
+    # {"role": "admin"|"employee", "employee_id": int|None}). A plain int,
+    # not a ForeignKey - Northwind lives in a SEPARATE database
+    # (NORTHWIND_DATABASE_URL), so there's no real FK to declare here.
+    # Only meaningful for role="user" accounts; "admin" bypasses RLS
+    # entirely and ignores this.
+    employee_id = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 

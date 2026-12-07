@@ -29,8 +29,35 @@ Called from:
 
 from langchain_core.tools import tool
 
+from db.database import SessionLocal
+from db.models import Document, DocumentChunk
 from services.query_service import ask
 from services.nl2sql_service import ask_db
+
+
+def _resolve_chunk_filenames(chunk_ids: list[int]) -> list[str]:
+    """Frontend build (Day 17/18) - citations. source_chunk_ids only ever
+    carried integers (Day 5's SOW, for the correction/feedback flow) -
+    resolving them to actual filenames is new, needed so a user sees
+    WHICH document an answer came from, not just an opaque chunk id.
+    Deduplicated, in first-seen order."""
+    if not chunk_ids:
+        return []
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(Document.filename)
+            .join(DocumentChunk, DocumentChunk.document_id == Document.id)
+            .filter(DocumentChunk.id.in_(chunk_ids))
+            .all()
+        )
+        seen = []
+        for (filename,) in rows:
+            if filename not in seen:
+                seen.append(filename)
+        return seen
+    finally:
+        db.close()
 
 
 def make_rag_tool(session_holder: dict, source_log: list = None, turn_id: int = None, user_id: int = None):
@@ -71,6 +98,7 @@ def make_rag_tool(session_holder: dict, source_log: list = None, turn_id: int = 
                 "subtask": question,
                 "grounded": result["grounded"],
                 "unsupported_claims": result["unsupported_claims"],
+                "source_files": _resolve_chunk_filenames(result["source_chunk_ids"]),
             })
 
         citation = f"(Source: RAG document chunks {result['source_chunk_ids']})"
@@ -130,6 +158,14 @@ def make_nl2sql_tool(user_context: dict, source_log: list = None, turn_id: int =
                 "source": result["source"],
                 "metric_used": result["metric_used"],
                 "sql": result["sql"],
+                # Frontend build (Day 17/18) - the raw result rows, for the
+                # per-question chart option. Only ever lives in THIS one
+                # API response's memory, never persisted (nl2sql_audit_log
+                # only stores row_count, not the rows themselves) - so
+                # charting only works for a question just asked in the
+                # current browser session, not one reloaded from history.
+                # Flagged honestly in the UI rather than silently missing.
+                "rows": result["rows"],
             })
 
         return f"{answer}\n{citation}"

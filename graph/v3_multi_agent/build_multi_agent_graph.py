@@ -24,6 +24,8 @@ without the top-level supervisor needing to understand any of that detail.
 Called from: run_chat_v3.py
 """
 
+import re
+
 from langchain_core.tools import tool, StructuredTool
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from langgraph.graph import StateGraph, START, END, MessagesState
@@ -65,6 +67,42 @@ SUPERVISOR_SYSTEM_PROMPT = (
 # "reasoning:" line) whenever the model includes it.
 
 
+def _emit(on_progress, message: str) -> None:
+    """Frontend build (Day 17/18) - every existing print() call site below
+    is replaced with this, so terminal visibility stays EXACTLY as it was
+    (print still always happens) while ALSO routing the same text to
+    on_progress, an optional callback the FastAPI streaming endpoint
+    (/ask/stream) uses to forward live progress to the browser. on_progress
+    is None for v1/v2/CLI and any direct call that doesn't pass one -
+    print() is the only thing that happens then, unchanged from before.
+    """
+    print(message)
+    if on_progress:
+        on_progress(message)
+
+
+_URL_PATTERN = re.compile(r"https?://\S+")
+
+
+def _extract_urls(text: str, limit: int = 5) -> list[str]:
+    """Frontend build (Day 17/18) - citations for Tavily answers. Tavily's
+    MCP tools return plain text (not structured JSON), but that text
+    already contains "URL: https://..." lines (visible in this file's own
+    terminal output) - a simple regex is enough to pull real source links
+    out of it, deduplicated, in first-seen order, capped at `limit` so one
+    huge search result doesn't produce an unreadable citation list."""
+    if not text:
+        return []
+    seen = []
+    for url in _URL_PATTERN.findall(text):
+        url = url.rstrip(").,;")  # trailing punctuation the regex can't help grabbing
+        if url not in seen:
+            seen.append(url)
+        if len(seen) >= limit:
+            break
+    return seen
+
+
 def _make_one_tool_agent(bound_tool):
     """Builds and compiles ONE single-tool sub-agent - its own LLM, its
     own agent<->tools loop, bound to only ONE tool. This sub-agent has no
@@ -98,7 +136,7 @@ def _make_one_tool_agent(bound_tool):
     return graph.compile()  # graph.compile() #1 or #2 - one per sub-agent
 
 
-def _stream_and_report(compiled_graph, label: str, initial_messages: list) -> dict:
+def _stream_and_report(compiled_graph, label: str, initial_messages: list, on_progress=None) -> dict:
     """Runs a compiled graph using .stream() instead of .invoke(), printing
     a live progress line for every step as it happens - which tool is
     being called (and with what argument), and a preview of what came
@@ -129,33 +167,37 @@ def _stream_and_report(compiled_graph, label: str, initial_messages: list) -> di
             # call itself so a reader sees "why" before "what".
             reasoning_text = extract_text(last_message.content) if last_message.content else ""
             if reasoning_text:
-                print(f"  [{label}] reasoning: {reasoning_text}")
+                _emit(on_progress, f"  [{label}] reasoning: {reasoning_text}")
             for tc in tool_calls:
-                print(f"  [{label}] -> calling {tc['name']}({tc['args']})")
+                _emit(on_progress, f"  [{label}] -> calling {tc['name']}({tc['args']})")
         elif getattr(last_message, "type", None) == "tool":
             preview = extract_text(last_message.content)
             preview = preview[:150] + ("..." if len(preview) > 150 else "")
-            print(f"  [{label}] <- result: {preview}")
+            _emit(on_progress, f"  [{label}] <- result: {preview}")
         elif getattr(last_message, "type", None) == "ai":
-            print(f"  [{label}] done reasoning.")
+            _emit(on_progress, f"  [{label}] done reasoning.")
 
     return final_state
 
 
-def _run_subagent_and_get_final_text(compiled_subagent, label: str, subtask: str) -> str:
+def _run_subagent_and_get_final_text(compiled_subagent, label: str, subtask: str, on_progress=None) -> str:
     """Runs a compiled sub-agent to completion on one subtask (streaming
     its own internal progress under the given label), returning only its
     final text answer. The SUPERVISOR never sees how many times the
     sub-agent called its own tool - only this final text crosses back up
-    to it - but the TERMINAL now shows it, via _stream_and_report's print
-    statements, so a human watching isn't left in the dark.
+    to it - but the TERMINAL (and now, optionally, the browser - Day
+    17/18's on_progress) shows it, via _stream_and_report's _emit calls,
+    so a human watching isn't left in the dark.
     """
-    print(f"  [{label}] starting on subtask: {subtask!r}")
-    result = _stream_and_report(compiled_subagent, label, [HumanMessage(content=subtask)])
+    _emit(on_progress, f"  [{label}] starting on subtask: {subtask!r}")
+    result = _stream_and_report(compiled_subagent, label, [HumanMessage(content=subtask)], on_progress=on_progress)
     return extract_text(result["messages"][-1].content)
 
 
-def _wrap_tavily_tool_with_audit_log(bound_tool, turn_id: int, session_id: int, user_id: int | None):
+def _wrap_tavily_tool_with_audit_log(
+    bound_tool, turn_id: int, session_id: int, user_id: int | None,
+    source_log: list = None, on_progress=None,
+):
     """Wraps one already-sync-compatible Tavily tool (from mcp_tools.py)
     with a THIN audit-logging layer - calls the real tool exactly as
     before, then persists one tavily_audit_log row (Day 15/16, closing
@@ -165,9 +207,20 @@ def _wrap_tavily_tool_with_audit_log(bound_tool, turn_id: int, session_id: int, 
     tools themselves are cached at module level in mcp_tools.py - this is
     the cheap part (just capturing turn_id/session_id/user_id via
     closure), not the expensive MCP discovery handshake.
+
+    source_log (Day 17/18, optional): same pattern as make_rag_tool/
+    make_nl2sql_tool's source_log - a mutable list this APPENDS to with
+    {"subtask": ..., "urls": [...]}, extracted from the tool's own
+    (unstructured) text result via _extract_urls(). This is what makes a
+    Tavily-sourced answer citable in the frontend the same way RAG
+    (source filenames) and NL2SQL (the actual SQL) already are.
     """
 
     def audited_func(**kwargs):
+        # No "-> calling" _emit here - _stream_and_report's own loop
+        # already prints that line for every supervisor tool call,
+        # Tavily's included (it's bound directly to the supervisor, not
+        # wrapped in a sub-agent) - this would just duplicate it.
         result = bound_tool.invoke(kwargs)
         result_text = extract_text(result) if not isinstance(result, str) else result
         log_tavily_call(
@@ -179,6 +232,8 @@ def _wrap_tavily_tool_with_audit_log(bound_tool, turn_id: int, session_id: int, 
             query_sent=str(kwargs),
             result_summary=result_text[:500] if result_text else None,
         )
+        if source_log is not None:
+            source_log.append({"subtask": str(kwargs), "urls": _extract_urls(result_text)})
         return result
 
     return StructuredTool(
@@ -189,7 +244,10 @@ def _wrap_tavily_tool_with_audit_log(bound_tool, turn_id: int, session_id: int, 
     )
 
 
-def build_multi_agent_graph(user_context: dict = None, turn_id: int = None, session_id: int = None, user_id: int = None):
+def build_multi_agent_graph(
+    user_context: dict = None, turn_id: int = None, session_id: int = None, user_id: int = None,
+    on_progress=None,
+):
     """Builds the full multi-agent hierarchy for one conversation:
     2 independent sub-agents (Step A), each wrapped as a plain tool the
     supervisor can call (Step B), and one supervisor bound to those
@@ -204,17 +262,26 @@ def build_multi_agent_graph(user_context: dict = None, turn_id: int = None, sess
     if ever called standalone (e.g. a future eval harness tweak).
 
     Returns (compiled_supervisor_graph, session_holder, nl2sql_source_log,
-    rag_source_log) - session_holder is the same session_id-tracking
-    mechanism as v2 (now pre-seeded with the ALREADY-resolved session_id,
-    so ask()'s own "create if none" fallback never actually triggers for
-    v3 anymore), nl2sql_source_log is a mutable list nl2sql_tool appends
-    to every time it runs (semantic-layer vs freeform), and rag_source_log
-    is the same pattern for Step 17's groundedness verdict - see
-    make_rag_tool()/make_nl2sql_tool()'s docstrings in agent_tools.py.
+    rag_source_log, tavily_source_log) - session_holder is the same
+    session_id-tracking mechanism as v2 (now pre-seeded with the
+    ALREADY-resolved session_id, so ask()'s own "create if none" fallback
+    never actually triggers for v3 anymore), nl2sql_source_log is a
+    mutable list nl2sql_tool appends to every time it runs (semantic-layer
+    vs freeform, plus the raw rows - Day 17/18's chart option), and
+    rag_source_log is the same pattern for Step 17's groundedness verdict
+    (plus Day 17/18's resolved source filenames) - see make_rag_tool()/
+    make_nl2sql_tool()'s docstrings in agent_tools.py. tavily_source_log
+    (Day 17/18, new) is the same pattern for Tavily's own citations - the
+    URLs extracted from each call's result text.
+
+    on_progress (Day 17/18, optional): forwarded into every _emit() call
+    site below - see _emit()'s own docstring. None means "print only",
+    unchanged from before this existed.
     """
     session_holder = {"session_id": session_id}
     nl2sql_source_log = []
     rag_source_log = []
+    tavily_source_log = []
 
     # --- Step A: 2 separately-compiled, single-tool sub-agents ------------
     rag_tool = make_rag_tool(session_holder, rag_source_log, turn_id=turn_id, user_id=user_id)
@@ -232,16 +299,16 @@ def build_multi_agent_graph(user_context: dict = None, turn_id: int = None, sess
         """Delegate to the RAG agent - it can answer questions from
         ingested financial documents (earnings reports, investor
         presentations - e.g. TCS, Sherwin-Williams)."""
-        print("[Supervisor] delegating to RAG agent...")
-        return _run_subagent_and_get_final_text(rag_agent, "RAG Agent", subtask)
+        _emit(on_progress, "[Supervisor] delegating to RAG agent...")
+        return _run_subagent_and_get_final_text(rag_agent, "RAG Agent", subtask, on_progress=on_progress)
 
     @tool
     def nl2sql_agent_tool(subtask: str) -> str:
         """Delegate to the NL2SQL agent - it can answer questions from the
         Northwind business database (orders, customers, products,
         employees, suppliers)."""
-        print("[Supervisor] delegating to NL2SQL agent...")
-        return _run_subagent_and_get_final_text(nl2sql_agent, "NL2SQL Agent", subtask)
+        _emit(on_progress, "[Supervisor] delegating to NL2SQL agent...")
+        return _run_subagent_and_get_final_text(nl2sql_agent, "NL2SQL Agent", subtask, on_progress=on_progress)
 
     # --- Step D (Step 15): Tavily's 4 MCP tools, added DIRECTLY - no
     # sub-agent wrapping, unlike rag_agent_tool/nl2sql_agent_tool above.
@@ -250,13 +317,15 @@ def build_multi_agent_graph(user_context: dict = None, turn_id: int = None, sess
     # are bound to the supervisor exactly like a plain tool would be -
     # see mcp_tools.py's docstring for the full reasoning.
     tavily_tools = get_tavily_tools()
-    print(f"[Supervisor] MCP tools discovered from Tavily: {[t.name for t in tavily_tools]}")
+    _emit(on_progress, f"[Supervisor] MCP tools discovered from Tavily: {[t.name for t in tavily_tools]}")
 
     # Wrapped fresh here, per question, with THIS question's turn_id -
     # the underlying tools stay cached at module level (mcp_tools.py),
     # only this thin audit-logging layer is rebuilt each time.
     audited_tavily_tools = [
-        _wrap_tavily_tool_with_audit_log(t, turn_id, session_id, user_id)
+        _wrap_tavily_tool_with_audit_log(
+            t, turn_id, session_id, user_id, source_log=tavily_source_log, on_progress=on_progress,
+        )
         for t in tavily_tools
     ]
 
@@ -264,7 +333,7 @@ def build_multi_agent_graph(user_context: dict = None, turn_id: int = None, sess
     # The FULL roster the supervisor is choosing from, printed once up
     # front - not just the Tavily subset - so a human sees everything
     # available BEFORE any reasoning/tool-picking happens, not after.
-    print(f"[Supervisor] Full tool roster: {[t.name for t in supervisor_tools]}")
+    _emit(on_progress, f"[Supervisor] Full tool roster: {[t.name for t in supervisor_tools]}")
 
     # --- Step C: the supervisor - SAME loop shape as v2's agent, bound to
     # SUB-AGENTS + raw MCP tools together ------------------------------------
@@ -299,10 +368,13 @@ def build_multi_agent_graph(user_context: dict = None, turn_id: int = None, sess
     # Total for this version: 3 separate graph.compile() calls
     # (2 sub-agents + 1 supervisor), versus v2's single graph.compile().
 
-    return compiled_supervisor, session_holder, nl2sql_source_log, rag_source_log
+    return compiled_supervisor, session_holder, nl2sql_source_log, rag_source_log, tavily_source_log
 
 
-def ask_nexus_multiagent(question: str, session_id: int = None, user_context: dict = None, user_id: int = None) -> dict:
+def ask_nexus_multiagent(
+    question: str, session_id: int = None, user_context: dict = None, user_id: int = None,
+    on_progress=None,
+) -> dict:
     """The single entry point. Order of operations, Day 15/16's design:
         -1. Resolve a real session_id (conversation_memory.py's
             get_or_create_session()) - UNCONDITIONALLY, before anything
@@ -365,7 +437,8 @@ def ask_nexus_multiagent(question: str, session_id: int = None, user_context: di
     recent_turns = get_recent_turns(session_id)
 
     guardrail = check_input_guardrail(question, recent_turns=recent_turns)
-    print(
+    _emit(
+        on_progress,
         f"[Guardrail] jailbreak_attempt={guardrail['jailbreak_attempt']} "
         f"in_scope={guardrail['in_scope']} - {guardrail['reason']}"
     )
@@ -377,6 +450,7 @@ def ask_nexus_multiagent(question: str, session_id: int = None, user_context: di
             "sub_agents_called": [],
             "nl2sql_source_log": [],
             "rag_source_log": [],
+            "tavily_source_log": [],
             "session_id": session_id,
             "from_cache": False,
             "cache_type": None,
@@ -391,6 +465,7 @@ def ask_nexus_multiagent(question: str, session_id: int = None, user_context: di
             "sub_agents_called": exact_hit["sub_agents_called"],
             "nl2sql_source_log": exact_hit.get("nl2sql_source_log", []),
             "rag_source_log": exact_hit.get("rag_source_log", []),
+            "tavily_source_log": exact_hit.get("tavily_source_log", []),
             "session_id": session_id,
             "from_cache": True,
             "cache_type": "exact",
@@ -405,6 +480,7 @@ def ask_nexus_multiagent(question: str, session_id: int = None, user_context: di
             "sub_agents_called": semantic_hit["sub_agents_called"],
             "nl2sql_source_log": semantic_hit.get("nl2sql_source_log", []),
             "rag_source_log": semantic_hit.get("rag_source_log", []),
+            "tavily_source_log": semantic_hit.get("tavily_source_log", []),
             "session_id": session_id,
             "from_cache": True,
             "cache_type": "semantic",
@@ -418,7 +494,7 @@ def ask_nexus_multiagent(question: str, session_id: int = None, user_context: di
     # turn exists, so the new question never shows up in its own "recent
     # history". Create the pending turn now to get a real turn_id to hand down.
     turn_id = create_pending_turn(session_id, user_id, question)
-    print(f"[Supervisor] short-term memory: feeding {len(recent_turns)} prior turn(s) from this session")
+    _emit(on_progress, f"[Supervisor] short-term memory: feeding {len(recent_turns)} prior turn(s) from this session")
 
     initial_messages = []
     for turn in recent_turns:
@@ -426,12 +502,12 @@ def ask_nexus_multiagent(question: str, session_id: int = None, user_context: di
         initial_messages.append(AIMessage(content=turn["answer"]))
     initial_messages.append(HumanMessage(content=question))
 
-    compiled_supervisor, session_holder, nl2sql_source_log, rag_source_log = build_multi_agent_graph(
-        user_context, turn_id=turn_id, session_id=session_id, user_id=user_id,
+    compiled_supervisor, session_holder, nl2sql_source_log, rag_source_log, tavily_source_log = build_multi_agent_graph(
+        user_context, turn_id=turn_id, session_id=session_id, user_id=user_id, on_progress=on_progress,
     )
 
-    print("[Supervisor] starting...")
-    result = _stream_and_report(compiled_supervisor, "Supervisor", initial_messages)
+    _emit(on_progress, "[Supervisor] starting...")
+    result = _stream_and_report(compiled_supervisor, "Supervisor", initial_messages, on_progress=on_progress)
 
     sub_agents_called = [
         tc["name"]
@@ -447,22 +523,26 @@ def ask_nexus_multiagent(question: str, session_id: int = None, user_context: di
         "sub_agents_called": sub_agents_called,
         "nl2sql_source_log": nl2sql_source_log,
         "rag_source_log": rag_source_log,
+        "tavily_source_log": tavily_source_log,
         "session_id": session_holder["session_id"],
         "from_cache": False,
         "cache_type": None,
         "blocked_by_guardrail": False,
     }
 
-    # Only answer + sub_agents_called + nl2sql_source_log + rag_source_log
-    # are cached - session_id is specific to THIS conversation and must
-    # never leak into a future cache hit for a different caller. Stored in
-    # BOTH tiers, so either a later exact repeat or a later paraphrase of
-    # this SAME question can hit on the next ask.
+    # Only answer + sub_agents_called + nl2sql_source_log + rag_source_log +
+    # tavily_source_log are cached - session_id is specific to THIS
+    # conversation and must never leak into a future cache hit for a
+    # different caller. Stored in BOTH tiers, so either a later exact
+    # repeat or a later paraphrase of this SAME question can hit on the
+    # next ask - citations included, since a cache hit should be just as
+    # citable as a fresh answer.
     cacheable_result = {
         "answer": response["answer"],
         "sub_agents_called": response["sub_agents_called"],
         "nl2sql_source_log": response["nl2sql_source_log"],
         "rag_source_log": response["rag_source_log"],
+        "tavily_source_log": response["tavily_source_log"],
     }
     set_cached_response(question, user_context, cacheable_result)
     set_semantically_cached_response(question, user_context, cacheable_result)

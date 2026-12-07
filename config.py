@@ -27,6 +27,9 @@ NORTHWIND_APP_DATABASE_URL = os.getenv("NORTHWIND_APP_DATABASE_URL")
 # credentials to configure locally, so it's not required in .env.
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
+# Frontend build (Day 17/18) - signs/verifies login JWTs (api/auth.py).
+JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
+
 # Tavily's remote MCP server (web search/extract/map/crawl) - Step 15.
 # Remote transport (an HTTP URL, not a local subprocess), since this
 # machine has no Node.js installed and the remote server needs nothing
@@ -60,3 +63,6 @@ if not NORTHWIND_APP_DATABASE_URL:
 
 if not TAVILY_API_KEY:
     raise ValueError("TAVILY_API_KEY is missing. Add it to your .env file.")
+
+if not JWT_SECRET_KEY:
+    raise ValueError("JWT_SECRET_KEY is missing. Add it to your .env file.")

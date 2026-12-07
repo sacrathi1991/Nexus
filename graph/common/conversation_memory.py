@@ -152,6 +152,25 @@ def get_recent_turns(session_id: int, limit: int = SHORT_TERM_MEMORY_TURNS) -> l
         db.close()
 
 
+def set_session_title_if_missing(session_id: int, question: str, max_len: int = 60) -> None:
+    """Frontend build (Day 17/18): chat_sessions.title existed already but
+    nothing ever set it, since no UI needed a human-readable session list
+    before now. Sets it ONCE, from the session's first question - exactly
+    what a ChatGPT/Claude-style sidebar needs to show, without a second
+    table or a new column. Safe to call on every /ask request; only the
+    very first call for a given session actually writes anything.
+    """
+    db = SessionLocal()
+    try:
+        session = db.query(ChatSession).filter(ChatSession.id == session_id).first()
+        if session and not session.title:
+            title = question if len(question) <= max_len else question[: max_len - 1] + "…"
+            session.title = title
+            db.commit()
+    finally:
+        db.close()
+
+
 def log_tavily_call(
     turn_id: int,
     session_id: int,

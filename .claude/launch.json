@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "nexus-api",
+      "runtimeExecutable": "D:\\Python\\Nexus\\NEXUS\\Scripts\\python.exe",
+      "runtimeArgs": ["-m", "uvicorn", "api.main:app", "--port", "8000"],
+      "port": 8000
+    },
+    {
+      "name": "nexus-ui",
+      "runtimeExecutable": "D:\\Python\\Nexus\\NEXUS\\Scripts\\python.exe",
+      "runtimeArgs": ["-m", "streamlit", "run", "ui/streamlit_app.py", "--server.port", "8501", "--server.headless", "true"],
+      "port": 8501
+    }
+  ]
+}
