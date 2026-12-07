@@ -89,7 +89,12 @@ def _run_sql(sql: str, user_context: dict = None) -> list[dict]:
         return [dict(row) for row in result.mappings().all()]
 
 
-def ask_db(question: str, user_context: dict = None) -> dict:
+def ask_db(
+    question: str,
+    user_context: dict = None,
+    turn_id: int | None = None,
+    user_id: int | None = None,
+) -> dict:
     """Answer a question - the semantic layer (step 9) is tried FIRST;
     free-form NL2SQL generation (steps 3-7) is only used as a fallback
     when no catalog metric fits. See _ask_db_semantic_layer() and
@@ -102,6 +107,10 @@ def ask_db(question: str, user_context: dict = None) -> dict:
     itself, on BOTH paths below, regardless of which one answers. Passing
     None means "no identity" - the policy then default-denies every row.
 
+    turn_id/user_id (Day 15/16): passed straight through to log_query(),
+    linking this call's audit row back to its parent conversation_turns
+    row. None when called outside v3's turn-tracking (e.g. v1/v2).
+
     Every returned dict includes "source" ("semantic_layer" or
     "nl2sql_generation") and "metric_used" (the matched metric's name, or
     None on the free-form path) - so a caller can always tell which path
@@ -113,7 +122,7 @@ def ask_db(question: str, user_context: dict = None) -> dict:
         missing = missing_required_parameters(match["metric"], match["parameters"])
         if not missing:
             result = _ask_db_semantic_layer(question, match["metric"], match["parameters"], user_context)
-            log_query(question, user_context, result)
+            log_query(question, user_context, result, turn_id=turn_id, user_id=user_id)
             return result
         # A metric matched, but a REQUIRED parameter couldn't be extracted
         # from the question (e.g. "how many orders for this customer" with
@@ -122,7 +131,7 @@ def ask_db(question: str, user_context: dict = None) -> dict:
         # least ask for clarification (step 7) instead.
 
     result = _ask_db_freeform(question, user_context)
-    log_query(question, user_context, result)
+    log_query(question, user_context, result, turn_id=turn_id, user_id=user_id)
     return result
 
 

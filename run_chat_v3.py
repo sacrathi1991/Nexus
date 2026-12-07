@@ -56,6 +56,17 @@ question answered from the ingested documents. See
 services/groundedness_check.py for how this works (a second LLM call,
 checking the first call's own answer against the retrieved chunks).
 
+Step 18 (short-term memory, Day 15/16): ask a question, then ask a
+GENUINE follow-up that only makes sense with the first one in mind (e.g.
+"What was TCS Q1 revenue?" then "What about Q2 revenue for the same
+company?") - watch the "[Supervisor] short-term memory: feeding N prior
+turn(s)" line. The supervisor should resolve "the same company" correctly
+without it ever being named again, since the last
+SHORT_TERM_MEMORY_TURNS (3) completed turns from THIS session are fed
+back as prior conversation context - replacing RAG's own retired,
+RAG-only _get_recent_history(). This works regardless of which tool(s)
+answered the earlier turns - see graph/common/conversation_memory.py.
+
 For any question that touches NL2SQL, watch the "NL2SQL path" line(s) -
 "semantic_layer" means a pre-built metric answered it (cheap, no SQL
 generated); "nl2sql_generation" means the LLM wrote fresh SQL itself,

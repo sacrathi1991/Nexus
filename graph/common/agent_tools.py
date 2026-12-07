@@ -33,7 +33,7 @@ from services.query_service import ask
 from services.nl2sql_service import ask_db
 
 
-def make_rag_tool(session_holder: dict, source_log: list = None):
+def make_rag_tool(session_holder: dict, source_log: list = None, turn_id: int = None, user_id: int = None):
     """Returns a rag_tool bound to ONE conversation's session_id, tracked
     via a mutable dict (session_holder) so the session_id ask() creates on
     its first call can be read back by the caller after this tool runs -
@@ -46,6 +46,10 @@ def make_rag_tool(session_holder: dict, source_log: list = None):
     "unsupported_claims": str}. Used by graph/v3_multi_agent's
     ask_nexus_multiagent() to surface groundedness explicitly for display,
     the same way nl2sql_source_log surfaces semantic-layer-vs-freeform.
+
+    turn_id/user_id (Day 15/16, optional): passed straight through to
+    ask(), so its rag_audit_log rows link back to the parent
+    conversation_turns row. None for v2 (no turn-tracking there).
     """
 
     @tool
@@ -54,7 +58,12 @@ def make_rag_tool(session_holder: dict, source_log: list = None):
         reports, investor presentations - e.g. TCS, Sherwin-Williams).
         Use this for questions about a company's financial results,
         business narrative, or anything from a report or transcript."""
-        result = ask(question=question, session_id=session_holder.get("session_id"))
+        result = ask(
+            question=question,
+            session_id=session_holder.get("session_id"),
+            turn_id=turn_id,
+            user_id=user_id,
+        )
         session_holder["session_id"] = result["session_id"]
 
         if source_log is not None:
@@ -77,7 +86,7 @@ def make_rag_tool(session_holder: dict, source_log: list = None):
     return rag_tool
 
 
-def make_nl2sql_tool(user_context: dict, source_log: list = None):
+def make_nl2sql_tool(user_context: dict, source_log: list = None, turn_id: int = None, user_id: int = None):
     """Returns an nl2sql_tool bound to ONE user's identity (user_context) -
     needed so ask_db()'s row-level security applies correctly. Fixed for
     the whole conversation (unlike session_id), so a plain closure over it
@@ -93,6 +102,10 @@ def make_nl2sql_tool(user_context: dict, source_log: list = None):
     paraphrased or truncated by the time a human sees the final answer,
     so source_log is the reliable, structured way to surface this for
     display (used by graph/v3_multi_agent's ask_nexus_multiagent()).
+
+    turn_id/user_id (Day 15/16, optional): passed straight through to
+    ask_db(), so its nl2sql_audit_log rows link back to the parent
+    conversation_turns row. None for v2 (no turn-tracking there).
     """
 
     @tool
@@ -101,7 +114,7 @@ def make_nl2sql_tool(user_context: dict, source_log: list = None):
         customers, products, employees, suppliers). Use this for counts,
         totals, rankings, or specific records from structured business
         data."""
-        result = ask_db(question=question, user_context=user_context)
+        result = ask_db(question=question, user_context=user_context, turn_id=turn_id, user_id=user_id)
         answer = result["answer"] or result["clarification_question"] or result["error"]
 
         citation = f"(Source: {result['source']}"

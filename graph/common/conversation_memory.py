@@ -1,0 +1,181 @@
+"""
+graph/common/conversation_memory.py
+
+Day 15/16's implementation layer - everything that reads/writes
+chat_sessions and conversation_turns on behalf of v3. Centralized here
+(not spread across build_multi_agent_graph.py) for the same reason every
+other cross-cutting concern lives in graph/common/: one place, reused by
+whatever needs it.
+
+Fixes a real, confirmed gap along the way: chat_sessions creation used to
+depend entirely on the RAG agent actually running (ask() was the only
+thing that ever created a new session row) - meaning an NL2SQL-only or
+Tavily-only first question never got a session_id at all, and every
+subsequent question in that "conversation" would also start fresh.
+get_or_create_session() below is called unconditionally, independent of
+which tool a question ends up needing.
+
+Called from: graph/v3_multi_agent/build_multi_agent_graph.py's
+             ask_nexus_multiagent(), as the backbone of every write.
+"""
+
+from db.database import SessionLocal
+from db.models import ChatSession, ConversationTurn, TavilyAuditLog
+
+SHORT_TERM_MEMORY_TURNS = 3
+# How many PRIOR turns (not raw messages - whole question+answer turns)
+# to feed back to the supervisor as short-term memory. Same bounding
+# reasoning as query_service.py's old HISTORY_LIMIT: keeps the prompt
+# from growing unboundedly as a conversation goes on. This REPLACES
+# RAG's own retired _get_recent_history() - one mechanism, covering
+# RAG/NL2SQL/Tavily turns alike, instead of a RAG-only 2-message window.
+
+
+def get_or_create_session(session_id: int | None, user_id: int | None = None) -> int:
+    """Returns a valid session_id - the one given, if it's real, or a
+    brand-new chat_sessions row's id otherwise. Called unconditionally,
+    at the very top of ask_nexus_multiagent(), BEFORE the guardrail check
+    even runs - so every question, regardless of outcome, has a real
+    session to attach its conversation_turns row to.
+    """
+    db = SessionLocal()
+    try:
+        if session_id:
+            existing = db.query(ChatSession).filter(ChatSession.id == session_id).first()
+            if existing:
+                return existing.id
+            # A session_id was given but doesn't match anything real -
+            # degrade to creating a new one, same as query_service.py's
+            # ask() already did for this exact case.
+
+        new_session = ChatSession(user_id=user_id)
+        db.add(new_session)
+        db.commit()
+        return new_session.id
+    finally:
+        db.close()
+
+
+def create_pending_turn(session_id: int, user_id: int | None, user_question: str) -> int:
+    """Inserts a conversation_turns row BEFORE the supervisor runs, with
+    final_answer still null - this is what gives the full pipeline a
+    real turn_id to pass down into rag_tool/nl2sql_tool/tavily tools
+    while they run, so their own audit rows can link back to it. Call
+    complete_turn() once the pipeline finishes to fill in the answer.
+    """
+    db = SessionLocal()
+    try:
+        turn = ConversationTurn(
+            session_id=session_id,
+            user_id=user_id,
+            user_question=user_question,
+            final_answer=None,
+            from_cache=False,
+            cache_type=None,
+            blocked_by_guardrail=False,
+        )
+        db.add(turn)
+        db.commit()
+        return turn.id
+    finally:
+        db.close()
+
+
+def complete_turn(turn_id: int, final_answer: str) -> None:
+    """Fills in the answer on a turn created by create_pending_turn(),
+    once the full pipeline has actually produced one."""
+    db = SessionLocal()
+    try:
+        turn = db.query(ConversationTurn).filter(ConversationTurn.id == turn_id).first()
+        if turn:
+            turn.final_answer = final_answer
+            db.commit()
+    finally:
+        db.close()
+
+
+def record_immediate_turn(
+    session_id: int,
+    user_id: int | None,
+    user_question: str,
+    final_answer: str,
+    from_cache: bool = False,
+    cache_type: str | None = None,
+    blocked_by_guardrail: bool = False,
+) -> int:
+    """One-shot insert for the paths where everything is already known
+    at once - a cache hit (exact or semantic) or a guardrail block.
+    Neither of these runs any tool, so there is no turn_id to hand down
+    to anything - this is purely a record that the question was asked,
+    with no child rows anywhere.
+    """
+    db = SessionLocal()
+    try:
+        turn = ConversationTurn(
+            session_id=session_id,
+            user_id=user_id,
+            user_question=user_question,
+            final_answer=final_answer,
+            from_cache=from_cache,
+            cache_type=cache_type,
+            blocked_by_guardrail=blocked_by_guardrail,
+        )
+        db.add(turn)
+        db.commit()
+        return turn.id
+    finally:
+        db.close()
+
+
+def get_recent_turns(session_id: int, limit: int = SHORT_TERM_MEMORY_TURNS) -> list[dict]:
+    """Fetches the most recent `limit` COMPLETED turns for this session,
+    oldest first - the short-term memory feed for the supervisor,
+    replacing RAG's own retired per-tool history mechanism.
+
+    Only turns with a non-null final_answer are eligible - a turn still
+    mid-flight (shouldn't normally be visible to a concurrent read, but
+    guards against it anyway) or one that somehow never completed is
+    skipped rather than fed back as a blank answer.
+    """
+    db = SessionLocal()
+    try:
+        recent = (
+            db.query(ConversationTurn)
+            .filter(ConversationTurn.session_id == session_id, ConversationTurn.final_answer.isnot(None))
+            .order_by(ConversationTurn.created_at.desc())
+            .limit(limit)
+            .all()
+        )
+        ordered = list(reversed(recent))
+        return [{"question": t.user_question, "answer": t.final_answer} for t in ordered]
+    finally:
+        db.close()
+
+
+def log_tavily_call(
+    turn_id: int,
+    session_id: int,
+    user_id: int | None,
+    subtask: str,
+    tool_called: str,
+    query_sent: str | None,
+    result_summary: str | None,
+) -> None:
+    """Persists one Tavily/MCP call - the audit trail that never existed
+    before Day 15 (cache hit or miss, nothing about a Tavily call was
+    ever written to the database; it only lived transiently inside one
+    graph run's in-memory state)."""
+    db = SessionLocal()
+    try:
+        db.add(TavilyAuditLog(
+            turn_id=turn_id,
+            session_id=session_id,
+            user_id=user_id,
+            subtask=subtask,
+            tool_called=tool_called,
+            query_sent=query_sent,
+            result_summary=result_summary,
+        ))
+        db.commit()
+    finally:
+        db.close()

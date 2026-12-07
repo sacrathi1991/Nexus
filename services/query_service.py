@@ -3,14 +3,22 @@ services/query_service.py
 
 Orchestrates the RAG query pipeline: embed the user's question, retrieve
 the most relevant chunks from document_chunks, build a prompt, ask the
-LLM, and save both the question and answer as `messages` rows — with the
-assistant message's source_chunk_ids populated, since that's what makes
+LLM, and save both the question and answer as `rag_audit_log` rows — with
+the assistant row's source_chunk_ids populated, since that's what makes
 the Section 1.3 correction/feedback flow possible at all.
 
 This is a plain function chain, NOT a LangGraph graph — see the discussion
 on why: there's only one path right now (retrieve -> answer), so there's
 no routing decision for LangGraph to make yet. That changes once NL2SQL
 is added as a second path.
+
+Day 15/16 update: the hand-built, RAG-only short-term memory this file
+used to compute (_get_recent_history()/_format_history(), a last-2-
+messages window fed into RAG_PROMPT's {history} slot) is RETIRED. That
+job is now done once, at the supervisor level, covering RAG/NL2SQL/Tavily
+turns alike - see graph/common/conversation_memory.py's get_recent_turns()
+and build_multi_agent_graph.py. Running both would have been exactly the
+"double-feeding" redundancy documented in Day 16.
 
 Called from: run_query.py right now (a manual CLI trigger, same role
              run_ingestion.py played for the ingestion pipeline). Later,
@@ -20,7 +28,7 @@ Called from: run_query.py right now (a manual CLI trigger, same role
 """
 
 from db.database import SessionLocal
-from db.models import DocumentChunk, ChatSession, Message
+from db.models import DocumentChunk, ChatSession, RagAuditLog
 from llm.embeddings_client import embeddings
 from llm.llm_client import llm
 from llm.prompts import RAG_PROMPT
@@ -30,47 +38,6 @@ TOP_K = 5
 # How many chunks to retrieve per question. A constant here (not in
 # config.yaml) since it's a query-pipeline-specific tuning knob, separate
 # from ingestion's CHUNK_SIZE/CHUNK_OVERLAP.
-
-HISTORY_LIMIT = 2
-# How many PRIOR messages (not exchanges — individual message rows) to
-# feed back to the LLM as short-term memory. Kept deliberately small: this
-# is what keeps the prompt from growing longer and longer as a
-# conversation goes on — the same constraint a real UI would need, since
-# an unbounded prompt eventually gets slow, expensive, and can hit the
-# model's context-length limit.
-
-
-def _get_recent_history(session, session_id: int, limit: int = HISTORY_LIMIT) -> list[Message]:
-    """Fetch the most recent `limit` messages already saved in this session.
-
-    Called from: ask() below, BEFORE the current question is saved — so
-    "recent history" never accidentally includes the question being asked
-    right now.
-
-    Returns them in chronological order (oldest of the two first), since
-    that's the order a human reading the conversation would expect —
-    the DB query itself fetches newest-first (to correctly get the LAST
-    2), then this reverses that just for display/prompt order.
-    """
-    recent = (
-        session.query(Message)
-        .filter(Message.session_id == session_id)
-        .order_by(Message.created_at.desc())
-        .limit(limit)
-        .all()
-    )
-    return list(reversed(recent))
-
-
-def _format_history(messages: list[Message]) -> str:
-    """Turn a list of Message rows into plain text for the prompt's {history} slot.
-
-    Called from: ask() below, right after _get_recent_history().
-    """
-    if not messages:
-        # First question in a session — there's nothing to show yet.
-        return "(none — this is the start of the conversation)"
-    return "\n".join(f"{m.role}: {m.content}" for m in messages)
 
 
 def _retrieve_top_chunks(session, question_embedding, k: int = TOP_K) -> list[DocumentChunk]:
@@ -104,7 +71,7 @@ def _extract_text(content) -> str:
     EITHER a plain string (older/simpler models) OR a list of structured
     content blocks like [{"type": "text", "text": "..."}, {"type": "..."}]
     (newer Gemini models, which can attach extra metadata blocks alongside
-    the actual answer text). Message.content is a plain Text database
+    the actual answer text). RagAuditLog.content is a plain Text database
     column, so it must always be a string by the time it's saved — this
     function handles both shapes and always returns one.
     """
@@ -137,7 +104,12 @@ def _build_context(chunks: list[DocumentChunk]) -> str:
     return "\n\n".join(f"[chunk_id={c.id}]\n{c.chunk_text}" for c in chunks)
 
 
-def ask(question: str, session_id: int | None = None, user_id: int | None = None) -> dict:
+def ask(
+    question: str,
+    session_id: int | None = None,
+    user_id: int | None = None,
+    turn_id: int | None = None,
+) -> dict:
     """Answer a question using RAG, and record the conversation in the database.
 
     Parameters:
@@ -145,6 +117,9 @@ def ask(question: str, session_id: int | None = None, user_id: int | None = None
         session_id — an existing chat_sessions.id to continue, or None to start a new session
         user_id    — which user this session belongs to (nullable for now, same as
                      documents.uploaded_by — no auth system built yet)
+        turn_id    — the conversation_turns.id this call belongs to (Day 15/16),
+                     so rag_audit_log rows can be joined back to the parent turn.
+                     None when called outside v3's turn-tracking (e.g. v1/v2).
 
     Returns a dict: {"answer": str, "source_chunk_ids": list[int],
     "session_id": int, "grounded": bool, "unsupported_claims": str} -
@@ -162,22 +137,18 @@ def ask(question: str, session_id: int | None = None, user_id: int | None = None
 
     if not session_row:
         # No existing session was given (or the given id didn't match
-        # anything) -> start a new conversation.
+        # anything) -> start a new conversation. In practice, v3 now
+        # resolves session_id upfront (conversation_memory.py's
+        # get_or_create_session()) before this is ever called, so this is
+        # a fallback for direct/v1/v2 callers, not the normal path anymore.
         session_row = ChatSession(user_id=user_id, title=question[:50])
         # title is just a display label (like ChatGPT's sidebar) — using
         # the first 50 characters of the first question as a placeholder.
         db.add(session_row)
-        db.commit()  # needed now so session_row.id exists for the messages below
+        db.commit()  # needed now so session_row.id exists for the rows below
 
-    # --- Step 1.5: capture recent history BEFORE saving the new question ---
-    # Must happen before Step 2 below — otherwise the question being asked
-    # right now would already be in the DB and could get counted as its
-    # own "recent history", which makes no sense.
-    history_messages = _get_recent_history(db, session_row.id)
-    history_text = _format_history(history_messages)
-
-    # --- Step 2: save the user's message ---------------------------------
-    db.add(Message(session_id=session_row.id, role="user", content=question))
+    # --- Step 2: save the user's row ---------------------------------
+    db.add(RagAuditLog(session_id=session_row.id, turn_id=turn_id, user_id=user_id, role="user", content=question))
     db.commit()
 
     # --- Step 3: embed the question ---------------------------------------
@@ -200,11 +171,11 @@ def ask(question: str, session_id: int | None = None, user_id: int | None = None
     else:
         # --- Step 5: build the prompt and ask the LLM -----------------------
         context = _build_context(chunks)
-        prompt = RAG_PROMPT.format(history=history_text, context=context, question=question)
+        prompt = RAG_PROMPT.format(context=context, question=question)
         response = llm.invoke(prompt)
         answer = _extract_text(response.content)
         source_chunk_ids = [c.id for c in chunks]
-        # This list is exactly what gets stored on the assistant message
+        # This list is exactly what gets stored on the assistant row
         # below — it's the traceability link the Day 5 SOW's correction
         # flow depends on entirely.
 
@@ -216,12 +187,16 @@ def ask(question: str, session_id: int | None = None, user_id: int | None = None
         grounded = groundedness["grounded"]
         unsupported_claims = groundedness["unsupported_claims"]
 
-    # --- Step 6: save the assistant's message, WITH its source chunks ------
-    db.add(Message(
+    # --- Step 6: save the assistant's row, WITH its source chunks ------
+    db.add(RagAuditLog(
         session_id=session_row.id,
+        turn_id=turn_id,
+        user_id=user_id,
         role="assistant",
         content=answer,
         source_chunk_ids=source_chunk_ids,
+        grounded=grounded,
+        unsupported_claims=unsupported_claims,
     ))
     db.commit()
 

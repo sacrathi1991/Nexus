@@ -24,8 +24,18 @@ from db.database import SessionLocal
 from db.models import NL2SQLAuditLog
 
 
-def log_query(question: str, user_context: dict, result: dict) -> None:
+def log_query(
+    question: str,
+    user_context: dict,
+    result: dict,
+    turn_id: int | None = None,
+    user_id: int | None = None,
+) -> None:
     """Insert one audit row for a completed ask_db() call.
+
+    turn_id/user_id (Day 15/16): links this row back to its parent
+    conversation_turns row, same ownership-scoping reason as every other
+    table in that redesign. None when called outside v3's turn-tracking.
 
     Never raises - a logging failure must not break the actual answer
     the user is waiting on. Any error here is printed, not propagated.
@@ -35,6 +45,8 @@ def log_query(question: str, user_context: dict, result: dict) -> None:
     try:
         db = SessionLocal()
         db.add(NL2SQLAuditLog(
+            turn_id=turn_id,
+            user_id=user_id,
             question=question,
             user_role=user_context.get("role"),
             employee_id=user_context.get("employee_id"),

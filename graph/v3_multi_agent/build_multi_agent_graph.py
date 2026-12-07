@@ -24,8 +24,8 @@ without the top-level supervisor needing to understand any of that detail.
 Called from: run_chat_v3.py
 """
 
-from langchain_core.tools import tool
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.tools import tool, StructuredTool
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from langgraph.graph import StateGraph, START, END, MessagesState
 from langgraph.prebuilt import ToolNode
 
@@ -34,6 +34,14 @@ from graph.common.response_cache import get_cached_response, set_cached_response
 from graph.common.semantic_cache import get_semantically_cached_response, set_semantically_cached_response
 from graph.common.mcp_tools import get_tavily_tools
 from graph.common.input_guardrail import check_input_guardrail
+from graph.common.conversation_memory import (
+    get_or_create_session,
+    create_pending_turn,
+    complete_turn,
+    record_immediate_turn,
+    get_recent_turns,
+    log_tavily_call,
+)
 
 from llm.llm_client import llm
 from graph.common.agent_tools import make_rag_tool, make_nl2sql_tool
@@ -147,26 +155,70 @@ def _run_subagent_and_get_final_text(compiled_subagent, label: str, subtask: str
     return extract_text(result["messages"][-1].content)
 
 
-def build_multi_agent_graph(user_context: dict = None):
+def _wrap_tavily_tool_with_audit_log(bound_tool, turn_id: int, session_id: int, user_id: int | None):
+    """Wraps one already-sync-compatible Tavily tool (from mcp_tools.py)
+    with a THIN audit-logging layer - calls the real tool exactly as
+    before, then persists one tavily_audit_log row (Day 15/16, closing
+    the gap where no Tavily call was ever recorded anywhere, cache hit or
+    miss). Wrapped fresh per QUESTION (here, inside build_multi_agent_graph,
+    which runs once per full-pipeline call) even though the underlying
+    tools themselves are cached at module level in mcp_tools.py - this is
+    the cheap part (just capturing turn_id/session_id/user_id via
+    closure), not the expensive MCP discovery handshake.
+    """
+
+    def audited_func(**kwargs):
+        result = bound_tool.invoke(kwargs)
+        result_text = extract_text(result) if not isinstance(result, str) else result
+        log_tavily_call(
+            turn_id=turn_id,
+            session_id=session_id,
+            user_id=user_id,
+            subtask=str(kwargs),
+            tool_called=bound_tool.name,
+            query_sent=str(kwargs),
+            result_summary=result_text[:500] if result_text else None,
+        )
+        return result
+
+    return StructuredTool(
+        name=bound_tool.name,
+        description=bound_tool.description,
+        args_schema=bound_tool.args_schema,
+        func=audited_func,
+    )
+
+
+def build_multi_agent_graph(user_context: dict = None, turn_id: int = None, session_id: int = None, user_id: int = None):
     """Builds the full multi-agent hierarchy for one conversation:
     2 independent sub-agents (Step A), each wrapped as a plain tool the
     supervisor can call (Step B), and one supervisor bound to those
     wrapped tools (Step C).
 
+    turn_id/session_id/user_id (Day 15/16, optional): when given (the
+    normal case now - ask_nexus_multiagent() always resolves these before
+    calling this), threaded down into every tool so its own audit row
+    (rag_audit_log / nl2sql_audit_log / tavily_audit_log) links back to
+    the parent conversation_turns row. None only disables the DB writes,
+    not the tools themselves - kept optional so this function still works
+    if ever called standalone (e.g. a future eval harness tweak).
+
     Returns (compiled_supervisor_graph, session_holder, nl2sql_source_log,
     rag_source_log) - session_holder is the same session_id-tracking
-    mechanism as v2, nl2sql_source_log is a mutable list nl2sql_tool
-    appends to every time it runs (semantic-layer vs freeform), and
-    rag_source_log is the same pattern for Step 17's groundedness verdict
-    - see make_rag_tool()/make_nl2sql_tool()'s docstrings in agent_tools.py.
+    mechanism as v2 (now pre-seeded with the ALREADY-resolved session_id,
+    so ask()'s own "create if none" fallback never actually triggers for
+    v3 anymore), nl2sql_source_log is a mutable list nl2sql_tool appends
+    to every time it runs (semantic-layer vs freeform), and rag_source_log
+    is the same pattern for Step 17's groundedness verdict - see
+    make_rag_tool()/make_nl2sql_tool()'s docstrings in agent_tools.py.
     """
-    session_holder = {"session_id": None}
+    session_holder = {"session_id": session_id}
     nl2sql_source_log = []
     rag_source_log = []
 
     # --- Step A: 2 separately-compiled, single-tool sub-agents ------------
-    rag_tool = make_rag_tool(session_holder, rag_source_log)
-    nl2sql_tool = make_nl2sql_tool(user_context, nl2sql_source_log)
+    rag_tool = make_rag_tool(session_holder, rag_source_log, turn_id=turn_id, user_id=user_id)
+    nl2sql_tool = make_nl2sql_tool(user_context, nl2sql_source_log, turn_id=turn_id, user_id=user_id)
 
     rag_agent = _make_one_tool_agent(rag_tool)
     nl2sql_agent = _make_one_tool_agent(nl2sql_tool)
@@ -200,7 +252,15 @@ def build_multi_agent_graph(user_context: dict = None):
     tavily_tools = get_tavily_tools()
     print(f"[Supervisor] MCP tools discovered from Tavily: {[t.name for t in tavily_tools]}")
 
-    supervisor_tools = [rag_agent_tool, nl2sql_agent_tool, *tavily_tools]
+    # Wrapped fresh here, per question, with THIS question's turn_id -
+    # the underlying tools stay cached at module level (mcp_tools.py),
+    # only this thin audit-logging layer is rebuilt each time.
+    audited_tavily_tools = [
+        _wrap_tavily_tool_with_audit_log(t, turn_id, session_id, user_id)
+        for t in tavily_tools
+    ]
+
+    supervisor_tools = [rag_agent_tool, nl2sql_agent_tool, *audited_tavily_tools]
     # The FULL roster the supervisor is choosing from, printed once up
     # front - not just the Tavily subset - so a human sees everything
     # available BEFORE any reasoning/tool-picking happens, not after.
@@ -242,20 +302,33 @@ def build_multi_agent_graph(user_context: dict = None):
     return compiled_supervisor, session_holder, nl2sql_source_log, rag_source_log
 
 
-def ask_nexus_multiagent(question: str, session_id: int = None, user_context: dict = None) -> dict:
-    """The single entry point - checks the INPUT GUARDRAIL first (Step
-    16), before anything else, then TWO cache tiers before running the
-    full multi-agent hierarchy, in order:
+def ask_nexus_multiagent(question: str, session_id: int = None, user_context: dict = None, user_id: int = None) -> dict:
+    """The single entry point. Order of operations, Day 15/16's design:
+        -1. Resolve a real session_id (conversation_memory.py's
+            get_or_create_session()) - UNCONDITIONALLY, before anything
+            else, independent of which tool ends up answering. Fixes a
+            real, confirmed gap: session creation used to depend entirely
+            on the RAG agent running, so an NL2SQL-only or Tavily-only
+            first question never got a session_id at all.
         0. Input guardrail (input_guardrail.py) - jailbreak attempt or
            out-of-scope request? Blocked here costs one small LLM call
            and nothing else - no cache lookup, no Tavily/DB/embedding
-           calls ever happen for a question that gets blocked.
+           calls ever happen for a question that gets blocked. Still
+           recorded as a conversation_turns row (blocked_by_guardrail=True)
+           - this is what makes even a blocked question visible at all.
         1. Exact-match cache (response_cache.py) - same question, worded
            identically. Free to check, zero API cost.
         2. Semantic cache (semantic_cache.py) - same question, worded
            differently. Costs one embedding call to check, catches
            paraphrases the exact-match tier can't.
-    Only on a miss from BOTH cache tiers does the full pipeline run. Returns:
+    Only on a miss from BOTH cache tiers does the full pipeline run -
+    which now ALSO feeds the last SHORT_TERM_MEMORY_TURNS completed turns
+    for this session back to the supervisor as prior conversation context
+    (conversation_memory.py's get_recent_turns()), replacing RAG's own
+    retired _get_recent_history() - one mechanism covering RAG/NL2SQL/
+    Tavily turns alike, not a RAG-only 2-message window.
+
+    Returns:
         {"answer": str, "sub_agents_called": list[str],
          "session_id": int | None, "from_cache": bool,
          "cache_type": "exact" | "semantic" | None,
@@ -273,21 +346,34 @@ def ask_nexus_multiagent(question: str, session_id: int = None, user_context: di
     directly, since the supervisor has no visibility into the raw tools at
     all - that isolation is the defining feature of this version.
 
-    Known, deliberately-accepted limitation: both tiers are per-question
-    caches, not conversation-aware - a follow-up question that depends on
-    earlier chat history (e.g. "what about that?") could, in principle,
-    hit a stale cached answer from a completely different, unrelated
-    conversation if a similar/identical question was ever asked before.
-    Not fixed here - documented as a real tradeoff of keeping this simple.
+    Known, deliberately-accepted limitation: both Redis cache tiers are
+    STILL per-question, not conversation-aware - a cached answer can come
+    from a completely different, unrelated conversation if the same (or
+    similar) question was ever asked before. The short-term memory feed
+    above does NOT change this - it only affects the full-pipeline path,
+    not whether a cache hit can fire. Documented as a real tradeoff of
+    keeping the cache layer simple (Day 15, Section 6).
     """
-    guardrail = check_input_guardrail(question)
+    session_id = get_or_create_session(session_id, user_id)
+
+    # Fetched BEFORE the guardrail check (Day 16 fix, confirmed via a real
+    # bug report) - without this, the guardrail judged a genuine follow-up
+    # ("where is the headquarter of THIS COMPANY") in total isolation,
+    # with no idea a prior turn had just established which company -
+    # exactly the kind of question short-term memory exists to make
+    # answerable, being blocked before memory ever got a chance to help.
+    recent_turns = get_recent_turns(session_id)
+
+    guardrail = check_input_guardrail(question, recent_turns=recent_turns)
     print(
         f"[Guardrail] jailbreak_attempt={guardrail['jailbreak_attempt']} "
         f"in_scope={guardrail['in_scope']} - {guardrail['reason']}"
     )
     if not guardrail["allowed"]:
+        answer = f"I can't help with that. {guardrail['reason']}"
+        record_immediate_turn(session_id, user_id, question, answer, blocked_by_guardrail=True)
         return {
-            "answer": f"I can't help with that. {guardrail['reason']}",
+            "answer": answer,
             "sub_agents_called": [],
             "nl2sql_source_log": [],
             "rag_source_log": [],
@@ -299,12 +385,13 @@ def ask_nexus_multiagent(question: str, session_id: int = None, user_context: di
 
     exact_hit = get_cached_response(question, user_context)
     if exact_hit is not None:
+        record_immediate_turn(session_id, user_id, question, exact_hit["answer"], from_cache=True, cache_type="exact")
         return {
             "answer": exact_hit["answer"],
             "sub_agents_called": exact_hit["sub_agents_called"],
             "nl2sql_source_log": exact_hit.get("nl2sql_source_log", []),
             "rag_source_log": exact_hit.get("rag_source_log", []),
-            "session_id": session_id,  # THIS caller's session, never overwritten by the cache
+            "session_id": session_id,
             "from_cache": True,
             "cache_type": "exact",
             "blocked_by_guardrail": False,
@@ -312,6 +399,7 @@ def ask_nexus_multiagent(question: str, session_id: int = None, user_context: di
 
     semantic_hit = get_semantically_cached_response(question, user_context)
     if semantic_hit is not None:
+        record_immediate_turn(session_id, user_id, question, semantic_hit["answer"], from_cache=True, cache_type="semantic")
         return {
             "answer": semantic_hit["answer"],
             "sub_agents_called": semantic_hit["sub_agents_called"],
@@ -325,11 +413,25 @@ def ask_nexus_multiagent(question: str, session_id: int = None, user_context: di
             "blocked_by_guardrail": False,
         }
 
-    compiled_supervisor, session_holder, nl2sql_source_log, rag_source_log = build_multi_agent_graph(user_context)
-    session_holder["session_id"] = session_id
+    # --- Full pipeline: recent_turns was already fetched above (and now
+    # also used for the guardrail check) - re-used here as-is, BEFORE this
+    # turn exists, so the new question never shows up in its own "recent
+    # history". Create the pending turn now to get a real turn_id to hand down.
+    turn_id = create_pending_turn(session_id, user_id, question)
+    print(f"[Supervisor] short-term memory: feeding {len(recent_turns)} prior turn(s) from this session")
+
+    initial_messages = []
+    for turn in recent_turns:
+        initial_messages.append(HumanMessage(content=turn["question"]))
+        initial_messages.append(AIMessage(content=turn["answer"]))
+    initial_messages.append(HumanMessage(content=question))
+
+    compiled_supervisor, session_holder, nl2sql_source_log, rag_source_log = build_multi_agent_graph(
+        user_context, turn_id=turn_id, session_id=session_id, user_id=user_id,
+    )
 
     print("[Supervisor] starting...")
-    result = _stream_and_report(compiled_supervisor, "Supervisor", [HumanMessage(content=question)])
+    result = _stream_and_report(compiled_supervisor, "Supervisor", initial_messages)
 
     sub_agents_called = [
         tc["name"]
@@ -337,8 +439,11 @@ def ask_nexus_multiagent(question: str, session_id: int = None, user_context: di
         for tc in (getattr(m, "tool_calls", None) or [])
     ]
 
+    final_answer = extract_text(result["messages"][-1].content)
+    complete_turn(turn_id, final_answer)
+
     response = {
-        "answer": extract_text(result["messages"][-1].content),
+        "answer": final_answer,
         "sub_agents_called": sub_agents_called,
         "nl2sql_source_log": nl2sql_source_log,
         "rag_source_log": rag_source_log,

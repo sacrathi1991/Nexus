@@ -1,9 +1,14 @@
 """
 db/models.py
 
-The 7 tables from the RAG SOW (Day 5 playbook doc), as SQLAlchemy ORM
-classes. Each class = one table. create_tables.py reads these definitions
-and issues the actual CREATE TABLE statements against Postgres.
+The original 7 tables from the RAG SOW (Day 5 playbook doc), plus Day 15's
+conversation-memory redesign (ConversationTurn, TavilyAuditLog, and
+Message renamed to RagAuditLog) - as SQLAlchemy ORM classes. Each class =
+one table. create_tables.py reads these definitions and issues CREATE
+TABLE statements for any that don't exist yet; existing tables being
+renamed/altered (messages -> rag_audit_log, nl2sql_audit_log's new
+columns) are handled by db/migrate_day15_schema.py instead, since
+create_all() never alters an existing table.
 """
 
 from datetime import datetime
@@ -89,20 +94,91 @@ class ChatSession(Base):
     title = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
-    messages = relationship("Message", back_populates="session")
+    messages = relationship("RagAuditLog", back_populates="session")
 
 
-class Message(Base):
-    __tablename__ = "messages"
+class ConversationTurn(Base):
+    """Day 15/16's parent "turn" table - one row per QUESTION asked,
+    however many tools it needs underneath (RAG/NL2SQL/Tavily, any mix).
+    Written on EVERY question, unconditionally - cache hit, blocked by
+    the input guardrail, or a full pipeline run - this is what makes
+    even a cache-hit or blocked question finally visible in the database
+    at all, instead of leaving zero trace (confirmed as a real gap before
+    this table existed).
+
+    turn_id (this table's own `id`) is the key every per-tool audit table
+    (rag_audit_log, nl2sql_audit_log, tavily_audit_log) links back to, so
+    a compound question's RAG half and NL2SQL half can be joined as "the
+    same turn" - something nl2sql_audit_log had no way to do before this.
+
+    final_answer is nullable because, for a full-pipeline run, this row
+    is inserted BEFORE the supervisor runs (so its id exists to pass down
+    as turn_id to the tools), then updated with the real answer once the
+    pipeline completes - see graph/common/conversation_memory.py.
+
+    Also the source for Step 18's short-term memory: the last few turns
+    for this session_id are fed back to the supervisor as context before
+    the next question, replacing RAG's own retired _get_recent_history().
+    """
+    __tablename__ = "conversation_turns"
 
     id = Column(Integer, primary_key=True)
     session_id = Column(Integer, ForeignKey("chat_sessions.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    user_question = Column(Text, nullable=False)
+    final_answer = Column(Text, nullable=True)
+    from_cache = Column(Boolean, nullable=False, default=False)
+    cache_type = Column(String, nullable=True)  # "exact" | "semantic" | null
+    blocked_by_guardrail = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class RagAuditLog(Base):
+    """RENAMED from Message (Day 15) - same role as nl2sql_audit_log, now
+    that this table's real purpose (an audit trail of every RAG call,
+    not just a generic chat log) is the same category of thing. Table
+    itself was renamed via db/migrate_day15_schema.py, preserving all
+    existing rows; this class definition just catches the model up to
+    match.
+
+    turn_id links back to the ConversationTurn this call was part of.
+    grounded/unsupported_claims are Step 17's groundedness verdict -
+    computed since Day 13 but never persisted anywhere until now (it
+    only lived transiently in rag_source_log during one run).
+    """
+    __tablename__ = "rag_audit_log"
+
+    id = Column(Integer, primary_key=True)
+    session_id = Column(Integer, ForeignKey("chat_sessions.id"), nullable=False)
+    turn_id = Column(Integer, ForeignKey("conversation_turns.id"), nullable=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     role = Column(String, nullable=False)  # "user" or "assistant"
     content = Column(Text, nullable=False)
     source_chunk_ids = Column(ARRAY(Integer), nullable=True)  # assistant messages only
+    grounded = Column(Boolean, nullable=True)  # assistant messages only
+    unsupported_claims = Column(Text, nullable=True)  # assistant messages only
     created_at = Column(DateTime, default=datetime.utcnow)
 
     session = relationship("ChatSession", back_populates="messages")
+
+
+class TavilyAuditLog(Base):
+    """NEW (Day 15) - the audit trail Tavily never had. Before this,
+    zero persistent record of any Tavily/MCP call existed, cache hit or
+    miss - results only ever lived transiently inside one graph run's
+    in-memory state. Mirrors rag_audit_log/nl2sql_audit_log's pattern.
+    """
+    __tablename__ = "tavily_audit_log"
+
+    id = Column(Integer, primary_key=True)
+    turn_id = Column(Integer, ForeignKey("conversation_turns.id"), nullable=False)
+    session_id = Column(Integer, ForeignKey("chat_sessions.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    subtask = Column(Text, nullable=False)
+    tool_called = Column(String, nullable=False)  # tavily_search / tavily_extract / ...
+    query_sent = Column(Text, nullable=True)
+    result_summary = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 class SchemaChunk(Base):
@@ -146,6 +222,8 @@ class NL2SQLAuditLog(Base):
     __tablename__ = "nl2sql_audit_log"
 
     id = Column(Integer, primary_key=True)
+    turn_id = Column(Integer, ForeignKey("conversation_turns.id"), nullable=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     question = Column(Text, nullable=False)
     user_role = Column(String, nullable=True)
     employee_id = Column(Integer, nullable=True)
@@ -162,7 +240,7 @@ class Feedback(Base):
     __tablename__ = "feedback"
 
     id = Column(Integer, primary_key=True)
-    message_id = Column(Integer, ForeignKey("messages.id"), nullable=False)
+    message_id = Column(Integer, ForeignKey("rag_audit_log.id"), nullable=False)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     rating = Column(String, nullable=False)  # "up" or "down"
     comment = Column(Text, nullable=True)
