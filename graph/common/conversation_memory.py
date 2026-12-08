@@ -19,6 +19,8 @@ Called from: graph/v3_multi_agent/build_multi_agent_graph.py's
              ask_nexus_multiagent(), as the backbone of every write.
 """
 
+import json
+
 from db.database import SessionLocal
 from db.models import ChatSession, ConversationTurn, TavilyAuditLog
 
@@ -81,14 +83,25 @@ def create_pending_turn(session_id: int, user_id: int | None, user_question: str
         db.close()
 
 
-def complete_turn(turn_id: int, final_answer: str) -> None:
+def complete_turn(turn_id: int, final_answer: str, extras: dict | None = None) -> None:
     """Fills in the answer on a turn created by create_pending_turn(),
-    once the full pipeline has actually produced one."""
+    once the full pipeline has actually produced one.
+
+    extras (Day 17/18, optional): the frontend's chart/citations/
+    reasoning-trail data (nl2sql_source_log, rag_source_log,
+    tavily_source_log, progress_log), JSON-serialized into the new
+    extras column - this is what lets a RELOADED historical turn still
+    show its chart/citations/reasoning trail, not just its answer text.
+    None for any caller that doesn't have this (v1/v2, or a future
+    direct call) - the column stays null, same as before this existed.
+    """
     db = SessionLocal()
     try:
         turn = db.query(ConversationTurn).filter(ConversationTurn.id == turn_id).first()
         if turn:
             turn.final_answer = final_answer
+            if extras is not None:
+                turn.extras = json.dumps(extras, default=str)
             db.commit()
     finally:
         db.close()
@@ -102,12 +115,21 @@ def record_immediate_turn(
     from_cache: bool = False,
     cache_type: str | None = None,
     blocked_by_guardrail: bool = False,
+    extras: dict | None = None,
 ) -> int:
     """One-shot insert for the paths where everything is already known
     at once - a cache hit (exact or semantic) or a guardrail block.
     Neither of these runs any tool, so there is no turn_id to hand down
     to anything - this is purely a record that the question was asked,
     with no child rows anywhere.
+
+    extras (feedback-pass fix): a cache hit's answer is a REPEAT of a
+    previous full-pipeline run, so its own source logs (which rows, which
+    SQL, which document) already exist - they were just never captured on
+    THIS turn, so reloading a cache-hit turn from history showed no
+    chart/citations/trail at all, even though the live display (built
+    straight from the cache payload) showed them correctly in the moment.
+    None for a guardrail block, which has nothing to cite.
     """
     db = SessionLocal()
     try:
@@ -119,6 +141,7 @@ def record_immediate_turn(
             from_cache=from_cache,
             cache_type=cache_type,
             blocked_by_guardrail=blocked_by_guardrail,
+            extras=json.dumps(extras, default=str) if extras is not None else None,
         )
         db.add(turn)
         db.commit()

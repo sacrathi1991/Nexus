@@ -30,7 +30,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from db.database import SessionLocal
-from db.models import ChatSession, ConversationTurn, User
+from db.models import ChatSession, ConversationTurn, Feedback, NL2SQLAuditLog, RagAuditLog, TavilyAuditLog, User
 from api.auth import (
     verify_password,
     create_access_token,
@@ -82,6 +82,7 @@ class TurnOut(BaseModel):
     question: str
     answer: str | None
     created_at: datetime
+    extras: dict | None = None
 
 
 # --- Routes ----------------------------------------------------------------
@@ -228,8 +229,54 @@ def get_session_turns(session_id: int, claims: dict = Depends(get_current_user))
         # from the API's response shape (question/answer), so FastAPI's
         # automatic ORM-to-Pydantic serialization can't bridge them.
         return [
-            TurnOut(question=t.user_question, answer=t.final_answer, created_at=t.created_at)
+            TurnOut(
+                question=t.user_question, answer=t.final_answer, created_at=t.created_at,
+                # extras is stored as a JSON TEXT column - parsed back into
+                # a dict here so the frontend gets structured data, not a
+                # raw string to parse itself. None for a cache-hit/blocked
+                # turn, or any turn asked before this column existed.
+                extras=json.loads(t.extras) if t.extras else None,
+            )
             for t in turns
         ]
+    finally:
+        db.close()
+
+
+@app.delete("/sessions/{session_id}")
+def delete_session(session_id: int, claims: dict = Depends(get_current_user)):
+    """Frontend feedback pass - conversations otherwise just pile up with
+    no way to remove one. Cascades by hand (children first, deepest
+    first) rather than relying on ON DELETE CASCADE at the DB level,
+    since the existing foreign keys were never declared with that -
+    changing them now would be its own separate migration; this gets the
+    same correct result without one.
+    """
+    db = SessionLocal()
+    try:
+        session = (
+            db.query(ChatSession)
+            .filter(ChatSession.id == session_id, ChatSession.user_id == claims["user_id"])
+            .first()
+        )
+        if not session:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+
+        turn_ids = [row.id for row in db.query(ConversationTurn.id).filter(ConversationTurn.session_id == session_id)]
+        rag_ids = [row.id for row in db.query(RagAuditLog.id).filter(RagAuditLog.session_id == session_id)]
+
+        if rag_ids:
+            # feedback.message_id -> rag_audit_log.id is NOT NULL with no
+            # cascade - any feedback left on this session's RAG answers
+            # must go before the rag_audit_log rows it points at.
+            db.query(Feedback).filter(Feedback.message_id.in_(rag_ids)).delete(synchronize_session=False)
+        db.query(RagAuditLog).filter(RagAuditLog.session_id == session_id).delete(synchronize_session=False)
+        db.query(TavilyAuditLog).filter(TavilyAuditLog.session_id == session_id).delete(synchronize_session=False)
+        if turn_ids:
+            db.query(NL2SQLAuditLog).filter(NL2SQLAuditLog.turn_id.in_(turn_ids)).delete(synchronize_session=False)
+        db.query(ConversationTurn).filter(ConversationTurn.session_id == session_id).delete(synchronize_session=False)
+        db.delete(session)
+        db.commit()
+        return {"deleted": True}
     finally:
         db.close()

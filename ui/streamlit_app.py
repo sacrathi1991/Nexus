@@ -9,30 +9,28 @@ FastAPI are two separate processes, exactly as they'll be on AWS later.
 Per-session document upload is deliberately NOT here - see Day 15 -
 Frontend Build Plan.docx's "Deferred" section (waits for real S3 access).
 
-Chart option (per-question, not per-session): appears only next to an
-answer that just came from NL2SQL with chart-worthy rows (2+ rows, at
-least one numeric column). Rendered directly in a right-hand column
-alongside the answer (no popover - a popover's own fixed width clipped
-against the page edge, needing an internal scrollbar to see the whole
-chart; a column has no such limit and needs no click to reveal). Built
-with matplotlib + seaborn (seaborn only changes the STYLE - theme,
-palette, gridlines, value labels - matplotlib still does the actual
-drawing and PNG export; seaborn has no chart type this bar chart needs
-that plain matplotlib couldn't already do). Only works for a question
-asked in THIS browser session - nl2sql_audit_log only ever stored
-row_count, never the actual rows, so a question reloaded from a past
-session's history (_load_session) has no rows to chart. A real
-limitation, not hidden: a chart-worthy historical turn simply shows no
-chart at all, rather than a broken one.
+Chart option (per-question, not per-session): a "📊 Chart" dropdown below
+an answer that came from NL2SQL with chart-worthy rows (2+ rows, at
+least one numeric column) - full page width once opened, never squeezed
+next to the answer text (an earlier pass tried a side-by-side column;
+a long answer looked cramped next to it - a full-width dropdown fixes
+that, same pattern as Sources/Reasoning trail below it). Built with
+matplotlib + seaborn (seaborn only changes the STYLE - theme, palette,
+gridlines, value labels - matplotlib still does the actual drawing and
+PNG export). Persisted server-side (conversation_turns.extras, Day
+17/18's feedback pass) - a question reloaded from a past session's
+history now shows the SAME chart a live one would, not just its answer
+text.
 
 Reasoning trail (same pass): a "🧠 Reasoning trail" dropdown under each
 answer - a readable summary (cache hit/miss, NL2SQL semantic-layer-vs-
 generated-SQL, RAG groundedness - the same formatting run_chat_v3.py's
 OWN CLI prints after getting a result, never previously reachable
-through the API) plus the full raw step-by-step trace (every line
-/ask/stream already streamed live, now also kept instead of discarded
-once the "Thinking..." box collapses). Same session-only limitation as
-chart/citations above - nothing here is persisted to the database yet.
+through the API) plus the full raw step-by-step trace, wrapped to the
+full dropdown width (st.text, not st.code - the latter forced its own
+horizontal scrollbar on long lines). Also persisted server-side, same
+as the chart above - survives both a page refresh and a reloaded past
+session, not just the live browser tab that asked it.
 
 Run (with api/main.py already running separately):
     streamlit run ui/streamlit_app.py
@@ -40,7 +38,9 @@ Run (with api/main.py already running separately):
 
 import io
 import json
+import os
 
+import jwt
 import matplotlib
 matplotlib.use("Agg")  # headless - never tries to open a GUI window, needed in a server process
 import matplotlib.pyplot as plt
@@ -48,12 +48,20 @@ import pandas as pd
 import requests
 import seaborn as sns
 import streamlit as st
+from dotenv import load_dotenv
 
 API_BASE_URL = "http://127.0.0.1:8000"
 
 st.set_page_config(page_title="Nexus", page_icon="💬", layout="wide")
 
 sns.set_theme(style="whitegrid")  # grid lines, cleaner default font/spacing than raw matplotlib
+
+# Feedback pass - login surviving a page refresh. load_dotenv() here (not
+# a full `import config`) on purpose: this process only ever needs the ONE
+# secret below, not config.py's Postgres/Google/Tavily keys and their
+# validation checks - Streamlit has no reason to depend on any of those.
+load_dotenv()
+JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 
 
 # --- Session state scaffolding ----------------------------------------------
@@ -76,10 +84,41 @@ def _auth_headers():
 def _logout():
     for key in ("token", "user_id", "email", "role", "session_id", "messages"):
         st.session_state[key] = None if key != "messages" else []
+    st.query_params.clear()
     st.rerun()
 
 
+def _restore_login_from_url():
+    """A hard page refresh starts a brand-new Streamlit session -
+    st.session_state resets to defaults every time - but the URL's own
+    query parameters DO survive a refresh, so the JWT is carried there
+    instead and re-verified (not just re-read) on every script run.
+
+    Honest tradeoff, stated plainly: this puts the token in the visible
+    address bar and browser history, rather than an invisible cookie.
+    Acceptable for this personal/local app; worth upgrading to a real
+    httpOnly cookie before any public deployment (Day 15's plan already
+    flags signup/forgot-password as a separate later phase - this
+    belongs in that same future pass).
+    """
+    if st.session_state.token is not None:
+        return
+    token = st.query_params.get("token")
+    if not token:
+        return
+    try:
+        claims = jwt.decode(token, JWT_SECRET_KEY, algorithms=["HS256"])
+    except jwt.PyJWTError:
+        st.query_params.clear()  # stale or tampered - drop it, back to the login page
+        return
+    st.session_state.token = token
+    st.session_state.user_id = claims["user_id"]
+    st.session_state.email = claims["email"]
+    st.session_state.role = claims["role"]
+
+
 _init_state()
+_restore_login_from_url()
 
 
 # --- Login screen -----------------------------------------------------------
@@ -109,6 +148,7 @@ def render_login():
             st.session_state.user_id = data["user_id"]
             st.session_state.email = data["email"]
             st.session_state.role = data["role"]
+            st.query_params["token"] = data["token"]  # survives a refresh - see _restore_login_from_url()
             st.rerun()
         else:
             st.error(resp.json().get("detail", "Login failed."))
@@ -173,21 +213,21 @@ def _extract_chart_rows(nl2sql_source_log: list) -> list[dict] | None:
 
 
 
-# --- Sidebar: account (tucked away) + sessions list + new session -----------
+# --- Sidebar: account + new session (one compact row) + sessions list -------
 def render_sidebar():
     with st.sidebar:
-        with st.popover("⚙️ Account"):
-            st.markdown(f"**{st.session_state.email}**")
-            st.caption(f"Role: {st.session_state.role}")
-            if st.button("Log out", use_container_width=True):
-                _logout()
-
-        st.divider()
-
-        if st.button("+ New session", use_container_width=True, type="primary"):
-            st.session_state.session_id = None
-            st.session_state.messages = []
-            st.rerun()
+        col_account, col_new = st.columns([2, 1])
+        with col_account:
+            with st.popover("⚙️ Account", use_container_width=True):
+                st.markdown(f"**{st.session_state.email}**")
+                st.caption(f"Role: {st.session_state.role}")
+                if st.button("Log out", use_container_width=True):
+                    _logout()
+        with col_new:
+            if st.button("+ New", use_container_width=True, type="primary", help="Start a new session"):
+                st.session_state.session_id = None
+                st.session_state.messages = []
+                st.rerun()
 
         st.divider()
         st.caption("Conversations")
@@ -203,12 +243,44 @@ def render_sidebar():
             return
 
         for session in resp.json():
-            label = session["title"] or f"Session {session['id']}"
-            is_current = session["id"] == st.session_state.session_id
-            if st.button(label, key=f"session_{session['id']}", use_container_width=True,
-                         type="secondary" if not is_current else "primary"):
-                _load_session(session["id"])
-                st.rerun()
+            sid = session["id"]
+            label = session["title"] or f"Session {sid}"
+            is_current = sid == st.session_state.session_id
+            confirm_key = f"confirm_delete_{sid}"
+
+            if st.session_state.get(confirm_key):
+                st.warning(f"Delete \"{label}\"? This can't be undone.")
+                c1, c2 = st.columns(2)
+                with c1:
+                    if st.button("Delete", key=f"confirm_yes_{sid}", use_container_width=True, type="primary"):
+                        _delete_session(sid)
+                        st.session_state[confirm_key] = False
+                        st.rerun()
+                with c2:
+                    if st.button("Cancel", key=f"confirm_no_{sid}", use_container_width=True):
+                        st.session_state[confirm_key] = False
+                        st.rerun()
+            else:
+                col_select, col_delete = st.columns([5, 1])
+                with col_select:
+                    if st.button(label, key=f"session_{sid}", use_container_width=True,
+                                 type="secondary" if not is_current else "primary"):
+                        _load_session(sid)
+                        st.rerun()
+                with col_delete:
+                    if st.button("🗑", key=f"delete_{sid}", help="Delete this conversation"):
+                        st.session_state[confirm_key] = True
+                        st.rerun()
+
+
+def _delete_session(session_id: int):
+    resp = requests.delete(f"{API_BASE_URL}/sessions/{session_id}", headers=_auth_headers(), timeout=10)
+    if resp.status_code != 200:
+        st.error("Couldn't delete that conversation.")
+        return
+    if st.session_state.session_id == session_id:
+        st.session_state.session_id = None
+        st.session_state.messages = []
 
 
 def _load_session(session_id: int):
@@ -223,12 +295,25 @@ def _load_session(session_id: int):
             "role": "user", "content": turn["question"], "chart_rows": None, "citations": None, "caption": None,
         })
         if turn["answer"]:
-            # No chart_rows/citations here on purpose - a reloaded
-            # historical turn never has the underlying rows/source logs
-            # available (see module docstring).
+            # extras (feedback pass) - persisted server-side in Day 17/18's
+            # new conversation_turns.extras column, so a RELOADED turn can
+            # rebuild the exact same chart/citations/reasoning trail a live
+            # one gets, using the SAME helper functions - no duplicated
+            # logic. None for a cache-hit/blocked turn, or any turn asked
+            # before this column existed - those fall back to no chart/
+            # citations/trail, same as before this fix.
+            extras = turn.get("extras") or {}
+            chart_rows = _extract_chart_rows(extras.get("nl2sql_source_log")) if extras else None
+            citations = _build_citations(extras) if extras else None
+            reasoning_trail = None
+            if extras:
+                reasoning_trail = {
+                    "summary_lines": _build_reasoning_summary(extras),
+                    "progress_log": extras.get("progress_log") or [],
+                }
             st.session_state.messages.append({
-                "role": "assistant", "content": turn["answer"], "chart_rows": None,
-                "citations": None, "caption": None, "reasoning_trail": None,
+                "role": "assistant", "content": turn["answer"], "chart_rows": chart_rows,
+                "citations": citations, "caption": None, "reasoning_trail": reasoning_trail,
             })
 
 
@@ -314,41 +399,45 @@ def _render_reasoning_trail(reasoning_trail: dict | None, key_suffix: str):
         progress_log = reasoning_trail.get("progress_log") or []
         if progress_log:
             st.markdown("**Full step-by-step trace** (same as this app's own terminal)")
-            st.code("\n".join(progress_log), language=None)
+            # st.code() does NOT wrap long lines - it renders a fixed-width
+            # box with its OWN horizontal scrollbar, forcing left-right
+            # scrolling to read one long line (feedback after the first
+            # pass). st.text() wraps within the full available width
+            # instead - no second scrollbar, and the expander itself
+            # already spans the full page width (see _render_answer below),
+            # so there's no narrow column squeezing it either.
+            st.text("\n".join(progress_log))
+
+
+def _render_chart(chart_rows: list[dict], key_suffix: str):
+    with st.expander("📊 Chart", expanded=False):
+        png_bytes = _render_chart_png(chart_rows)
+        if png_bytes is None:
+            st.caption("Couldn't find a plottable column in this result.")
+            return
+        st.image(png_bytes, use_container_width=True)
+        st.download_button(
+            "⬇ Download chart", data=png_bytes, file_name="nexus_chart.png",
+            mime="image/png", key=f"dl_{key_suffix}", use_container_width=True,
+        )
 
 
 def _render_answer(content: str, chart_rows: list[dict] | None, caption: str | None,
                     citations: dict | None, reasoning_trail: dict | None, key_suffix: str):
-    """One answer, laid out as text (+ caption + sources + reasoning
-    trail) on the left and its chart - if this question has one -
-    directly visible on the RIGHT, at the top of the answer, no click
-    needed. Replaces the earlier popover: a popover's own fixed width
-    got clipped at the page edge, forcing a scrollbar just to see one
-    chart - a column has no such ceiling, and sits right where the user
-    asked for it (beside the answer, not buried after a long block of text)."""
+    """The answer text ALWAYS gets the full message width - never
+    squeezed into a narrower column next to a chart (feedback after the
+    first pass: a long answer in a 3/5-width column looked cramped next
+    to the chart). The chart, sources, and reasoning trail are each
+    their own full-width dropdown below the text instead - visible on
+    demand, never competing with the text for horizontal space, and each
+    gets the full page width once opened rather than a column's slice of it."""
+    st.markdown(content)
+    if caption:
+        st.caption(caption)
     if chart_rows:
-        col_text, col_chart = st.columns([3, 2], gap="medium")
-    else:
-        col_text, col_chart = st.container(), None
-
-    with col_text:
-        st.markdown(content)
-        if caption:
-            st.caption(caption)
-        _render_citations(citations, key_suffix)
-        _render_reasoning_trail(reasoning_trail, key_suffix)
-
-    if col_chart is not None:
-        with col_chart:
-            png_bytes = _render_chart_png(chart_rows)
-            if png_bytes is None:
-                st.caption("Couldn't find a plottable column in this result.")
-            else:
-                st.image(png_bytes, use_container_width=True)
-                st.download_button(
-                    "⬇ Download chart", data=png_bytes, file_name="nexus_chart.png",
-                    mime="image/png", key=f"dl_{key_suffix}", use_container_width=True,
-                )
+        _render_chart(chart_rows, key_suffix)
+    _render_citations(citations, key_suffix)
+    _render_reasoning_trail(reasoning_trail, key_suffix)
 
 
 # --- Main chat panel ---------------------------------------------------------

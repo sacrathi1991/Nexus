@@ -426,6 +426,19 @@ def ask_nexus_multiagent(
     not whether a cache hit can fire. Documented as a real tradeoff of
     keeping the cache layer simple (Day 15, Section 6).
     """
+    # Day 17/18 (feedback pass) - wraps whatever on_progress the caller gave
+    # (None, for the API's plain /ask; the live-streaming callback, for
+    # /ask/stream) so every _emit() below ALSO accumulates into this list,
+    # regardless of which caller is listening live. This is what gets
+    # persisted via complete_turn()'s extras - a reloaded historical turn
+    # can then show the exact same step-by-step trace a live one showed.
+    collected_progress: list[str] = []
+
+    def _tracked_on_progress(message: str) -> None:
+        collected_progress.append(message)
+        if on_progress:
+            on_progress(message)
+
     session_id = get_or_create_session(session_id, user_id)
 
     # Fetched BEFORE the guardrail check (Day 16 fix, confirmed via a real
@@ -438,7 +451,7 @@ def ask_nexus_multiagent(
 
     guardrail = check_input_guardrail(question, recent_turns=recent_turns)
     _emit(
-        on_progress,
+        _tracked_on_progress,
         f"[Guardrail] jailbreak_attempt={guardrail['jailbreak_attempt']} "
         f"in_scope={guardrail['in_scope']} - {guardrail['reason']}"
     )
@@ -459,7 +472,15 @@ def ask_nexus_multiagent(
 
     exact_hit = get_cached_response(question, user_context)
     if exact_hit is not None:
-        record_immediate_turn(session_id, user_id, question, exact_hit["answer"], from_cache=True, cache_type="exact")
+        record_immediate_turn(
+            session_id, user_id, question, exact_hit["answer"], from_cache=True, cache_type="exact",
+            extras={
+                "nl2sql_source_log": exact_hit.get("nl2sql_source_log", []),
+                "rag_source_log": exact_hit.get("rag_source_log", []),
+                "tavily_source_log": exact_hit.get("tavily_source_log", []),
+                "progress_log": [],  # nothing ran this time - this IS the full "trace" for a cache hit
+            },
+        )
         return {
             "answer": exact_hit["answer"],
             "sub_agents_called": exact_hit["sub_agents_called"],
@@ -474,7 +495,15 @@ def ask_nexus_multiagent(
 
     semantic_hit = get_semantically_cached_response(question, user_context)
     if semantic_hit is not None:
-        record_immediate_turn(session_id, user_id, question, semantic_hit["answer"], from_cache=True, cache_type="semantic")
+        record_immediate_turn(
+            session_id, user_id, question, semantic_hit["answer"], from_cache=True, cache_type="semantic",
+            extras={
+                "nl2sql_source_log": semantic_hit.get("nl2sql_source_log", []),
+                "rag_source_log": semantic_hit.get("rag_source_log", []),
+                "tavily_source_log": semantic_hit.get("tavily_source_log", []),
+                "progress_log": [],
+            },
+        )
         return {
             "answer": semantic_hit["answer"],
             "sub_agents_called": semantic_hit["sub_agents_called"],
@@ -494,7 +523,7 @@ def ask_nexus_multiagent(
     # turn exists, so the new question never shows up in its own "recent
     # history". Create the pending turn now to get a real turn_id to hand down.
     turn_id = create_pending_turn(session_id, user_id, question)
-    _emit(on_progress, f"[Supervisor] short-term memory: feeding {len(recent_turns)} prior turn(s) from this session")
+    _emit(_tracked_on_progress, f"[Supervisor] short-term memory: feeding {len(recent_turns)} prior turn(s) from this session")
 
     initial_messages = []
     for turn in recent_turns:
@@ -503,11 +532,11 @@ def ask_nexus_multiagent(
     initial_messages.append(HumanMessage(content=question))
 
     compiled_supervisor, session_holder, nl2sql_source_log, rag_source_log, tavily_source_log = build_multi_agent_graph(
-        user_context, turn_id=turn_id, session_id=session_id, user_id=user_id, on_progress=on_progress,
+        user_context, turn_id=turn_id, session_id=session_id, user_id=user_id, on_progress=_tracked_on_progress,
     )
 
-    _emit(on_progress, "[Supervisor] starting...")
-    result = _stream_and_report(compiled_supervisor, "Supervisor", initial_messages, on_progress=on_progress)
+    _emit(_tracked_on_progress, "[Supervisor] starting...")
+    result = _stream_and_report(compiled_supervisor, "Supervisor", initial_messages, on_progress=_tracked_on_progress)
 
     sub_agents_called = [
         tc["name"]
@@ -516,7 +545,12 @@ def ask_nexus_multiagent(
     ]
 
     final_answer = extract_text(result["messages"][-1].content)
-    complete_turn(turn_id, final_answer)
+    complete_turn(turn_id, final_answer, extras={
+        "nl2sql_source_log": nl2sql_source_log,
+        "rag_source_log": rag_source_log,
+        "tavily_source_log": tavily_source_log,
+        "progress_log": collected_progress,
+    })
 
     response = {
         "answer": final_answer,

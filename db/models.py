@@ -138,6 +138,14 @@ class ConversationTurn(Base):
     from_cache = Column(Boolean, nullable=False, default=False)
     cache_type = Column(String, nullable=True)  # "exact" | "semantic" | null
     blocked_by_guardrail = Column(Boolean, nullable=False, default=False)
+    # Frontend build (Day 17/18) - a JSON blob (nl2sql_source_log,
+    # rag_source_log, tavily_source_log, progress_log), so a question
+    # reloaded from history still has its chart/citations/reasoning trail
+    # - previously only ever held in memory for the one browser session
+    # that asked it, gone the moment the page refreshed or a different
+    # session was reloaded. Nullable - a cache-hit/guardrail-blocked turn
+    # has nothing to put here, and old rows predate this column entirely.
+    extras = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
