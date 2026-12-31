@@ -1,0 +1,12 @@
+NEXUS/
+__pycache__/
+*.pyc
+.env
+*.pem
+Other_Documents/
+eval/
+ingestion/
+.git/
+.claude/
+*.docx
+Ambigous query output.txt

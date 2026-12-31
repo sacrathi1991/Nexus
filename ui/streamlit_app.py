@@ -50,7 +50,15 @@ import seaborn as sns
 import streamlit as st
 from dotenv import load_dotenv
 
-API_BASE_URL = "http://127.0.0.1:8000"
+# API_BASE_URL = "http://127.0.0.1:8000"
+API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000")
+
+# Baked into the image at build time (see Dockerfile.ui's BUILD_TIME arg and
+# the CI/CD pipeline's "Build and push the frontend image" step) - shown in
+# the footer so a glance at the live site confirms which deployment is
+# actually running, without needing to check ECS. "local-dev" is what shows
+# when running straight from the terminal, not via a built image.
+BUILD_TIME = os.getenv("BUILD_TIME", "local-dev")
 
 st.set_page_config(page_title="Nexus", page_icon="💬", layout="wide")
 
@@ -138,7 +146,18 @@ def render_login():
                 json={"email": email, "password": password},
                 timeout=10,
             )
-        except requests.exceptions.ConnectionError:
+        except requests.exceptions.ConnectionError as e:
+            print(f"[DEBUG] API_BASE_URL={API_BASE_URL!r} connection error: {e}")
+            try:
+                with open("/etc/resolv.conf") as f:
+                    print(f"[DEBUG] /etc/resolv.conf:\n{f.read()}")
+            except Exception as e2:
+                print(f"[DEBUG] could not read /etc/resolv.conf: {e2}")
+            try:
+                with open("/etc/hosts") as f:
+                    print(f"[DEBUG] /etc/hosts:\n{f.read()}")
+            except Exception as e2:
+                print(f"[DEBUG] could not read /etc/hosts: {e2}")
             st.error(f"Can't reach the Nexus API at {API_BASE_URL}. Is `uvicorn api.main:app` running?")
             return
 
@@ -562,3 +581,5 @@ else:
     render_sidebar()
     st.title("Nexus")
     render_chat()
+
+st.caption(f"Build: {BUILD_TIME}")

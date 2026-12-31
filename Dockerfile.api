@@ -1,0 +1,24 @@
+FROM python:3.12-slim
+
+# Node.js/npx - needed to launch the Tavily MCP server as a local stdio
+# subprocess (graph/common/mcp_tools.py). Not a Python dependency, so it
+# isn't in requirements-api.txt.
+RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements-api.txt .
+RUN pip install --no-cache-dir -r requirements-api.txt
+
+COPY api/ ./api/
+COPY db/ ./db/
+COPY graph/ ./graph/
+COPY nl2sql/ ./nl2sql/
+COPY llm/ ./llm/
+COPY services/ ./services/
+COPY config.py config.yaml ./
+
+EXPOSE 8000
+
+CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]

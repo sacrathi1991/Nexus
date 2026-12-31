@@ -29,6 +29,7 @@ Called from: graph/v3_multi_agent/build_multi_agent_graph.py, which adds
 
 import asyncio
 import os
+import shutil
 
 from langchain_core.tools import StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -46,8 +47,11 @@ from config import TAVILY_API_KEY
 # earlier version/Day 12 doc for why "local" doesn't mean the underlying
 # work is local), but it's different code, so it isn't guaranteed to
 # share the remote bridge's bug.
-_NODE_DIR = r"C:\Program Files\nodejs"
-_NPX_PATH = os.path.join(_NODE_DIR, "npx.cmd")
+# Resolved via PATH first (works once Node is installed in the Linux
+# container, same as on a dev machine with npx on PATH) - the hardcoded
+# Windows path is only a fallback for a local Windows setup where it
+# isn't on PATH for some reason.
+_NPX_PATH = shutil.which("npx") or r"C:\Program Files\nodejs\npx.cmd"
 
 # Cached after the first fetch - the MCP discovery handshake (connect,
 # then tools/list) only needs to happen ONCE per process, since Tavily's
@@ -68,7 +72,10 @@ async def _fetch_tavily_tools() -> list:
     nl2sql_agent_tool once returned.
     """
     env = dict(os.environ)
-    env["PATH"] = _NODE_DIR + os.pathsep + env.get("PATH", "")
+    # If _NPX_PATH came from shutil.which, its directory (and node
+    # alongside it) is already on PATH. Only the hardcoded-fallback case
+    # needs its directory added explicitly.
+    env["PATH"] = os.path.dirname(_NPX_PATH) + os.pathsep + env.get("PATH", "")
     env["TAVILY_API_KEY"] = TAVILY_API_KEY
 
     client = MultiServerMCPClient({
