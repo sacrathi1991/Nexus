@@ -70,7 +70,15 @@ jobs:
         run: pip install -r requirements-api.txt
 
       - name: Install PostgreSQL 16 client tools
+        # Ubuntu's own default repos only ship one generic, release-tied
+        # client version - not every PostgreSQL version by exact name.
+        # PostgreSQL's own official repo is added here first specifically
+        # so "postgresql-client-16" resolves, matching the pgvector/
+        # pgvector:pg16 service container and the fixture dumps exactly.
         run: |
+          sudo apt-get install -y wget gnupg
+          wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /usr/share/keyrings/postgresql.gpg
+          echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
           sudo apt-get install -y postgresql-client-16
 
