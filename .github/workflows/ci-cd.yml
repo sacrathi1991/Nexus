@@ -81,6 +81,16 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
           sudo apt-get install -y postgresql-client-16
+          # ubuntu-latest already ships some other psql/pg_restore by
+          # default - prepend the version-16 one's real install path so
+          # every later step's bare "psql"/"pg_restore" resolves to THIS
+          # one, not whatever was already on PATH beforehand.
+          echo "/usr/lib/postgresql/16/bin" >> $GITHUB_PATH
+
+      - name: Verify the right client version is now on PATH
+        run: |
+          which pg_restore
+          pg_restore --version
 
       - name: Create northwind database and pgvector extension
         run: |
