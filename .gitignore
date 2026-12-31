@@ -1,0 +1,13 @@
+# Secret files
+.env
+*.pem
+
+# Virtual Environment
+NEXUS/
+
+# Self created files by python
+__pycache__/
+*.pyc
+
+# Word's own temporary lock files (e.g. "~$xus v3 - Test Question Bank.docx")
+~$*

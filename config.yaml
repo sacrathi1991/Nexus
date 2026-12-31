@@ -1,0 +1,11 @@
+llm:
+  model: gemini-3.5-flash-lite
+  temperature: 0.3
+
+embeddings:
+  model: models/gemini-embedding-001
+  dimension: 3072
+
+chunking:
+  chunk_size: 1000
+  chunk_overlap: 150
